@@ -156,6 +156,18 @@ const CLAUDE_MAPPED = [
 /** Claude Code Bash response properties mapped directly to columns; the rest is kept as bash_response in extra JSON. */
 const BASH_MAPPED = ['stdout', 'stderr', 'interrupted'] as const;
 
+/** Claude Code object tool_response keys that duplicate tool_input verbatim, keyed by normalized tool. */
+const CLAUDE_RESPONSE_INPUT_ECHOES: Record<string, readonly (readonly [responseKey: string, inputKey: string])[]> = {
+    edit: [
+        ['oldString', 'old_string'],
+        ['newString', 'new_string'],
+        ['edits', 'edits'],
+        ['new_source', 'new_source'],
+    ],
+    write: [['content', 'content']],
+    agent: [['prompt', 'prompt']],
+};
+
 /** Antigravity payload properties mapped directly to columns and excluded from extra JSON. */
 const AGY_MAPPED = [
     'conversationId',
@@ -270,6 +282,7 @@ export function normalizeTool(name: string): string {
  * **Parses Claude Code hook payload into normalized row**.
  *
  * - extracts command line, target file, stdout, stderr, and interrupt state
+ * - strips non-context `originalFile` snapshots and verbatim input echoes from object tool responses
  * - recovers exit codes from bash error messages
  * - moves unmapped payload attributes into extra JSON
  *
@@ -281,6 +294,7 @@ export function fromClaude(payload: Json, env: Record<string, string | undefined
         return null;
     }
     const toolName = str(payload.tool_name) ?? 'unknown';
+    const tool = normalizeTool(toolName);
     const input = obj(payload.tool_input);
     const response = payload.tool_response;
     const error = str(payload.error);
@@ -310,7 +324,7 @@ export function fromClaude(payload: Json, env: Record<string, string | undefined
                 extraSource = { ...payload, bash_response: rest };
             }
         } else {
-            output = JSON.stringify(response);
+            output = JSON.stringify(compactClaudeResponse(tool, response, input));
         }
     }
     const exitMatch = error?.match(MATCH_CLAUDE_EXIT_CODE);
@@ -327,7 +341,7 @@ export function fromClaude(payload: Json, env: Record<string, string | undefined
         model: null,
         root: normalizeRoot(root),
         tool_name: toolName,
-        tool: normalizeTool(toolName),
+        tool,
         command: str(input.command),
         file_path: str(input.file_path) ?? str(input.notebook_path),
         failed: failed ? 1 : 0,
@@ -776,6 +790,47 @@ function without(payload: Json, keys: readonly string[]): Json {
 function omit(payload: Json, keys: readonly string[]): string | null {
     const rest = without(payload, keys);
     return Object.keys(rest).length > 0 ? JSON.stringify(rest) : null;
+}
+
+/**
+ * **Strips non-context file snapshots and verbatim input echoes from Claude Code object tool responses**.
+ *
+ * - drops `originalFile` on edit/write responses (Claude Code's UI diff backdrop, never in model context)
+ * - omits fields that repeat `tool_input` verbatim (preserving them if modified, e.g. user edits or stamped files)
+ * - leaves arrays, primitives, and all other tools untouched
+ */
+function compactClaudeResponse(tool: string, response: unknown, input: Json): unknown {
+    if (typeof response !== 'object' || response === null || Array.isArray(response)) {
+        return response;
+    }
+    const fields = response as Json;
+    const drop = new Set<string>();
+    if ((tool === 'edit' || tool === 'write') && 'originalFile' in fields) {
+        drop.add('originalFile');
+    }
+    const echoes = CLAUDE_RESPONSE_INPUT_ECHOES[tool];
+    if (echoes !== undefined) {
+        for (const [responseKey, inputKey] of echoes) {
+            if (responseKey in fields && sameJsonValue(fields[responseKey], input[inputKey])) {
+                drop.add(responseKey);
+            }
+        }
+    }
+    if (drop.size === 0) {
+        return response;
+    }
+    return without(fields, [...drop]);
+}
+
+/** Compares two JSON values by strict equality for primitives and serialized equality for objects/arrays. */
+function sameJsonValue(a: unknown, b: unknown): boolean {
+    if (a === b) {
+        return true;
+    }
+    if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
+        return false;
+    }
+    return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /** Converts file URI strings or filesystem paths to native filesystem path. */

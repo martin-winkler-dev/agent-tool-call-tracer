@@ -102,6 +102,8 @@ CREATE TABLE tool_calls (
 
 The database uses WAL mode, so you can read it while agents run.
 
+For Claude Code object responses (`Edit`, `MultiEdit`, `NotebookEdit`, `Write`, `Agent`), `originalFile` (Claude Code's UI diff backdrop, not in model context) and fields that verbatim repeat `tool_input` (`oldString`, `newString`, `edits`, `new_source`, `content`, `prompt`) are omitted from `output` and `output_chars` while keeping `structuredPatch` and all other metadata.
+
 Calls the hook could not log are listed in `errors.log` next to the database.
 
 ## Backfilling deferred fields

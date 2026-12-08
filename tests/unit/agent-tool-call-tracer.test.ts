@@ -239,6 +239,220 @@ describe('claude', () => {
         expect(row).toMatchObject({ tool: 'read', file_path: 'a.ts', output: JSON.stringify(response) });
     });
 
+    test('Edit strips originalFile and verbatim input echoes while keeping diffs and user edits', () => {
+        const patch = [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-a', '+b'] }];
+        const standard = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'e1',
+                cwd: dir,
+                tool_name: 'Edit',
+                tool_input: { file_path: 'a.ts', old_string: 'a', new_string: 'b', replace_all: false },
+                tool_response: {
+                    filePath: 'a.ts',
+                    oldString: 'a',
+                    newString: 'b',
+                    originalFile: 'x'.repeat(50_000),
+                    structuredPatch: patch,
+                    userModified: false,
+                    replaceAll: false,
+                    contentNotInModelContext: true,
+                },
+            },
+            {},
+            NOW,
+        );
+        const expected = JSON.stringify({
+            filePath: 'a.ts',
+            structuredPatch: patch,
+            userModified: false,
+            replaceAll: false,
+            contentNotInModelContext: true,
+        });
+        expect(standard).toMatchObject({ tool: 'edit', output: expected, output_chars: expected.length });
+
+        const userEdited = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'e2',
+                cwd: dir,
+                tool_name: 'Edit',
+                tool_input: { file_path: 'a.ts', old_string: 'a', new_string: 'b' },
+                tool_response: {
+                    filePath: 'a.ts',
+                    oldString: 'a',
+                    newString: 'c',
+                    originalFile: 'full pre-edit file',
+                    structuredPatch: patch,
+                    userModified: true,
+                },
+            },
+            {},
+            NOW,
+        );
+        expect(JSON.parse(userEdited?.output ?? '{}')).toEqual({
+            filePath: 'a.ts',
+            newString: 'c',
+            structuredPatch: patch,
+            userModified: true,
+        });
+    });
+
+    test('Write strips originalFile and verbatim content echo while keeping modified content', () => {
+        const created = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'w1',
+                cwd: dir,
+                tool_name: 'Write',
+                tool_input: { file_path: 'a.ts', content: 'export const x = 1;\n' },
+                tool_response: {
+                    type: 'create',
+                    filePath: 'a.ts',
+                    content: 'export const x = 1;\n',
+                    structuredPatch: [],
+                    originalFile: null,
+                    userModified: false,
+                },
+            },
+            {},
+            NOW,
+        );
+        expect(JSON.parse(created?.output ?? '{}')).toEqual({
+            type: 'create',
+            filePath: 'a.ts',
+            structuredPatch: [],
+            userModified: false,
+        });
+
+        const stamped = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'w2',
+                cwd: dir,
+                tool_name: 'Write',
+                tool_input: { file_path: 'mem.md', content: 'note' },
+                tool_response: {
+                    type: 'update',
+                    filePath: 'mem.md',
+                    content: '---\nstamped: true\n---\nnote',
+                    structuredPatch: [],
+                    originalFile: 'old note',
+                    userModified: false,
+                    memdirStamped: true,
+                },
+            },
+            {},
+            NOW,
+        );
+        expect(JSON.parse(stamped?.output ?? '{}')).toEqual({
+            type: 'update',
+            filePath: 'mem.md',
+            content: '---\nstamped: true\n---\nnote',
+            structuredPatch: [],
+            userModified: false,
+            memdirStamped: true,
+        });
+    });
+
+    test('MultiEdit, NotebookEdit, Agent and array responses compact only redundant fields', () => {
+        const edits = [{ old_string: 'a', new_string: 'b' }];
+        const multiSame = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'm1',
+                cwd: dir,
+                tool_name: 'MultiEdit',
+                tool_input: { file_path: 'a.ts', edits },
+                tool_response: {
+                    filePath: 'a.ts',
+                    edits: [{ old_string: 'a', new_string: 'b' }],
+                    originalFile: 'old',
+                    structuredPatch: [],
+                },
+            },
+            {},
+            NOW,
+        );
+        expect(JSON.parse(multiSame?.output ?? '{}')).toEqual({ filePath: 'a.ts', structuredPatch: [] });
+
+        const multiDiff = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'm2',
+                cwd: dir,
+                tool_name: 'MultiEdit',
+                tool_input: { file_path: 'a.ts', edits },
+                tool_response: {
+                    filePath: 'a.ts',
+                    edits: [{ old_string: 'a', new_string: 'c' }],
+                    originalFile: 'old',
+                },
+            },
+            {},
+            NOW,
+        );
+        expect(JSON.parse(multiDiff?.output ?? '{}')).toEqual({
+            filePath: 'a.ts',
+            edits: [{ old_string: 'a', new_string: 'c' }],
+        });
+
+        const notebook = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'n1',
+                cwd: dir,
+                tool_name: 'NotebookEdit',
+                tool_input: { notebook_path: 'a.ipynb', new_source: 'print(1)' },
+                tool_response: { cell_id: 'c1', new_source: 'print(1)', originalFile: 'raw ipynb' },
+            },
+            {},
+            NOW,
+        );
+        expect(JSON.parse(notebook?.output ?? '{}')).toEqual({ cell_id: 'c1' });
+
+        const agent = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'a1',
+                cwd: dir,
+                tool_name: 'Agent',
+                tool_input: { prompt: 'do work', subagent_type: 'worker-opus' },
+                tool_response: { status: 'completed', agentId: 'sub1', prompt: 'do work', totalTokens: 500 },
+            },
+            {},
+            NOW,
+        );
+        expect(JSON.parse(agent?.output ?? '{}')).toEqual({
+            status: 'completed',
+            agentId: 'sub1',
+            totalTokens: 500,
+        });
+
+        const mcpArray = [{ type: 'text', text: 'ok' }];
+        const mcp = toRow(
+            'claude',
+            {
+                session_id: 's1',
+                tool_use_id: 'mcp1',
+                cwd: dir,
+                tool_name: 'mcp__demo__ping',
+                tool_response: mcpArray,
+            },
+            {},
+            NOW,
+        );
+        expect(mcp).toMatchObject({ tool: 'mcp', output: JSON.stringify(mcpArray) });
+    });
+
     test('a plain string response is stored directly as output', () => {
         const row = toRow(
             'claude',
