@@ -48,6 +48,7 @@ export type ToolCallRow = {
     output: string | null;
     stderr: string | null;
     output_chars: number | null;
+    duration_ms: number | null;
     input: string;
     extra: string | null;
 };
@@ -89,7 +90,7 @@ export type FillResult = { filled: number; pending: number; background: number }
 // -------------------------------------------------------------------
 
 /** SQLite schema version tracked in PRAGMA user_version. */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 /** Maximum time window (24h) in milliseconds for resolving missing transcript steps. */
 const AGY_BACKFILL_MS = 24 * 60 * 60 * 1000;
@@ -114,6 +115,9 @@ const MATCH_AGY_GENERIC_EXIT_CODE = /^Command exited with code (-?\d+)/m;
 
 /** Identifies Antigravity output indicating task handoff to a background process. */
 const MATCH_AGY_BACKGROUND = /^(?:Created At: .*\n)?Tool is running as a background task with task id: /;
+
+/** Parses Created At and Completed At ISO timestamp header lines at the start of Antigravity step outputs. */
+const MATCH_AGY_TIMESTAMPS = /^Created At: ([^\r\n]+)\r?\nCompleted At: ([^\r\n]+)/;
 
 /** Maps raw agent tool identifiers to normalized taxonomy categories. */
 const TOOLS: Record<string, string> = {
@@ -151,6 +155,7 @@ const CLAUDE_MAPPED = [
     'tool_response',
     'error',
     'is_interrupt',
+    'duration_ms',
 ] as const;
 
 /** Claude Code Bash response properties mapped directly to columns; the rest is kept as bash_response in extra JSON. */
@@ -211,6 +216,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     output TEXT,
     stderr TEXT,
     output_chars INTEGER,
+    duration_ms INTEGER,
     input TEXT NOT NULL,
     extra TEXT,
     UNIQUE (agent, session_id, call_id)
@@ -247,6 +253,7 @@ const COLUMNS = [
     'output',
     'stderr',
     'output_chars',
+    'duration_ms',
     'input',
     'extra',
 ] as const satisfies readonly (keyof ToolCallRow)[];
@@ -351,6 +358,7 @@ export function fromClaude(payload: Json, env: Record<string, string | undefined
         output,
         stderr,
         output_chars: output?.length ?? null,
+        duration_ms: claudeDurationMs(payload.duration_ms),
         input: JSON.stringify(input),
         extra: omit(extraSource, CLAUDE_MAPPED),
     };
@@ -433,6 +441,7 @@ export function fromAgy(payload: Json, now: Date): ToolCallRow {
         output: null,
         stderr: null,
         output_chars: null,
+        duration_ms: null,
         input: JSON.stringify(args),
         extra: omit(payload, AGY_MAPPED),
     };
@@ -540,12 +549,14 @@ export function backfillAgy(
             continue;
         }
         const exitCode = agyExitCode(step, row.tool_name);
+        const durationMs = agyDurationMs(step);
         const error = row.error ?? str(step.error);
         const failed = error !== null || step.status === 'ERROR' || (exitCode !== null && exitCode !== 0);
         updates.push([
             output,
             output?.length ?? null,
             exitCode,
+            durationMs,
             failed ? 1 : 0,
             error,
             JSON.stringify({ ...extra, step_type: step.type, step_status: status }),
@@ -556,7 +567,7 @@ export function backfillAgy(
         return 0;
     }
     const update = db.query(
-        `UPDATE tool_calls SET output = ?, output_chars = ?, exit_code = ?, failed = ?, error = ?, extra = ? WHERE id = ? AND ${AGY_PENDING}`,
+        `UPDATE tool_calls SET output = ?, output_chars = ?, exit_code = ?, duration_ms = ?, failed = ?, error = ?, extra = ? WHERE id = ? AND ${AGY_PENDING}`,
     );
     return db
         .transaction(() => updates.reduce((filled, values) => filled + update.run(...values).changes, 0))
@@ -881,10 +892,29 @@ function foldCase(path: string): string {
     return process.platform === 'win32' ? path.toLowerCase() : path;
 }
 
+/** Rounds a finite non-negative number to integer milliseconds, or returns null. */
+function claudeDurationMs(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) + 0 : null;
+}
+
 /** Extracts numeric process exit code from command console output. */
 function agyExitCode(step: AgyStep, toolName: string): number | null {
     const match = toolName === 'run_command' ? step.content?.match(MATCH_AGY_GENERIC_EXIT_CODE) : null;
     return match ? Number(match[1]) : null;
+}
+
+/** Extracts elapsed milliseconds from Created At and Completed At header lines in Antigravity step output. */
+function agyDurationMs(step: AgyStep): number | null {
+    const match = step.content?.match(MATCH_AGY_TIMESTAMPS);
+    if (!match) {
+        return null;
+    }
+    const start = Date.parse(match[1].trim());
+    const end = Date.parse(match[2].trim());
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) {
+        return null;
+    }
+    return end - start;
 }
 
 /**
@@ -905,6 +935,9 @@ function openDb(file: string): Database {
         db.transaction(() => {
             if (schemaVersion(db) < SCHEMA_VERSION) {
                 db.run(SCHEMA);
+                if (!hasColumn(db, 'duration_ms')) {
+                    db.run('ALTER TABLE tool_calls ADD COLUMN duration_ms INTEGER');
+                }
                 db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
             }
         }).immediate();
@@ -930,6 +963,12 @@ function enableWal(db: Database): void {
 /** Reads the schema version stored in PRAGMA user_version. */
 function schemaVersion(db: Database): number {
     return (db.query('PRAGMA user_version').get() as { user_version: number }).user_version;
+}
+
+/** Checks whether a column exists on the tool_calls table. */
+function hasColumn(db: Database, column: string): boolean {
+    const columns = db.query('PRAGMA table_info(tool_calls)').all() as { name: string }[];
+    return columns.some((info) => info.name === column);
 }
 
 /** Resolves the existing Antigravity transcript path, preferring transcript_full.jsonl. */

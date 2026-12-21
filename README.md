@@ -94,6 +94,7 @@ CREATE TABLE tool_calls (
     output            TEXT,              -- full result, no cap
     stderr            TEXT,              -- claude Bash
     output_chars      INTEGER,
+    duration_ms       INTEGER,           -- claude PostToolUse (exact ms) | agy transcript Created At..Completed At (1s resolution)
     input             TEXT NOT NULL,     -- full tool input as JSON
     extra             TEXT,              -- remaining payload fields as JSON (claude: bash_response; agy: step_type, step_status)
     UNIQUE (agent, session_id, call_id)
@@ -108,8 +109,9 @@ Calls the hook could not log are listed in `errors.log` next to the database.
 
 ## Backfilling deferred fields
 
-- **Antigravity:** AGY writes a tool's result only after the hook has run. Each AGY row therefore starts with `output` NULL and is filled by the next AGY tool call in that conversation or its parent/subagent conversations (for up to 24 hours, scanning the recent transcript tail).
+- **Antigravity:** AGY writes a tool's result only after the hook has run. Each AGY row therefore starts with `output` and `duration_ms` NULL and is filled by the next AGY tool call in that conversation or its parent/subagent conversations (for up to 24 hours, scanning the recent transcript tail).
 - **Claude Code:** `PostToolUse` payloads do not include the model name. Each Claude Code row starts with `model` NULL and is filled from the session or subagent transcript when `Stop`, `SubagentStop`, or `SessionEnd` fires (note: Claude Code caps `SessionEnd` hooks via `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`, ~1.5 s by default).
+- **Schema upgrades:** Upgrading an existing database adds `duration_ms` in place without rewriting or auto-backfilling older rows, so rows logged before the upgrade keep `duration_ms` NULL (for Claude Code, older rows still have `extra ->> '$.duration_ms'`).
 
 Before an analysis, fill every pending AGY and Claude Code row, with no age limit:
 

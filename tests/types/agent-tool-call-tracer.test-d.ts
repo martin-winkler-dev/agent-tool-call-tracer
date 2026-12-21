@@ -13,6 +13,7 @@ export type TestFillResult = Expect<Equal<FillResult, { filled: number; pending:
 export type TestRowAgent = Expect<Equal<ToolCallRow['agent'], Agent>>;
 export type TestRowFailed = Expect<Equal<ToolCallRow['failed'], 0 | 1>>;
 export type TestRowInterrupted = Expect<Equal<ToolCallRow['interrupted'], 0 | 1 | null>>;
+export type TestRowDurationMs = Expect<Equal<ToolCallRow['duration_ms'], number | null>>;
 
 // 4. AgyStep structure
 export type TestAgyStepIndex = Expect<Equal<AgyStep['step_index'], number>>;

@@ -501,6 +501,47 @@ describe('claude', () => {
         }
     });
 
+    test('duration_ms is mapped to its column, rounded, and omitted from extra', () => {
+        const valid = toRow(
+            'claude',
+            { session_id: 's', tool_use_id: 'd1', cwd: dir, tool_name: 'Read', duration_ms: 125, other: 'keep' },
+            {},
+            NOW,
+        );
+        expect(valid).toMatchObject({ duration_ms: 125 });
+        expect(JSON.parse(valid?.extra ?? '{}')).toEqual({ cwd: dir, other: 'keep' });
+
+        const rounded = toRow(
+            'claude',
+            { session_id: 's', tool_use_id: 'd2', cwd: dir, tool_name: 'Read', duration_ms: 42.6 },
+            {},
+            NOW,
+        );
+        expect(rounded).toMatchObject({ duration_ms: 43 });
+
+        const zero = toRow(
+            'claude',
+            { session_id: 's', tool_use_id: 'd3', cwd: dir, tool_name: 'Read', duration_ms: -0 },
+            {},
+            NOW,
+        );
+        expect(Object.is(zero?.duration_ms, 0)).toBe(true);
+
+        const missing = toRow('claude', { session_id: 's', tool_use_id: 'd4', cwd: dir, tool_name: 'Read' }, {}, NOW);
+        expect(missing).toMatchObject({ duration_ms: null });
+
+        for (const invalid of [-1, -0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '125', null]) {
+            const row = toRow(
+                'claude',
+                { session_id: 's', tool_use_id: 'd5', cwd: dir, tool_name: 'Read', duration_ms: invalid },
+                {},
+                NOW,
+            );
+            expect(row).toMatchObject({ duration_ms: null });
+            expect(JSON.parse(row?.extra ?? '{}')).toEqual({ cwd: dir });
+        }
+    });
+
     test('parseClaudeModels maps tool_use ids to assistant models and skips partial lines', () => {
         const text = [
             line({ type: 'user', message: { role: 'user', content: 'hi' } }),
@@ -849,6 +890,7 @@ describe('agy', () => {
                 failed: 0,
                 error: null,
                 output: null,
+                duration_ms: null,
             },
         ]);
     });
@@ -986,7 +1028,82 @@ describe('agy', () => {
         ]);
         log(agyPayload(8, { name: 'run_command', args: { CommandLine: 'false' } }, path));
         log(agyPayload(10, { name: 'read_file', args: {} }, path));
-        expect(rows()[0]).toMatchObject({ exit_code: 2, failed: 1, output: content });
+        expect(rows()[0]).toMatchObject({ exit_code: 2, failed: 1, output: content, duration_ms: null });
+    });
+
+    test('backfillAgy extracts duration_ms from Created At and Completed At headers', () => {
+        const logs = join(dir, 'logs-duration');
+        const path = writeTranscript(logs, [
+            line({
+                step_index: 1,
+                type: 'GENERIC',
+                status: 'DONE',
+                content: 'Created At: 2026-12-21T10:34:34+01:00\nCompleted At: 2026-12-21T10:34:36+01:00\nok',
+            }),
+            line({
+                step_index: 2,
+                type: 'GENERIC',
+                status: 'DONE',
+                content: 'Created At: 2026-12-21T10:34:34+01:00\nCompleted At: 2026-12-21T10:34:34+01:00\nsame second',
+            }),
+            line({
+                step_index: 3,
+                type: 'GENERIC',
+                status: 'RUNNING',
+                content: 'Created At: 2026-12-21T10:34:34+01:00\nstill running',
+            }),
+            line({
+                step_index: 4,
+                type: 'GENERIC',
+                status: 'RUNNING',
+                content:
+                    'Created At: 2026-12-21T10:34:34+01:00\nTool is running as a background task with task id: c/task-4',
+            }),
+            line({
+                step_index: 5,
+                type: 'GENERIC',
+                status: 'DONE',
+                content: 'Created At: 2026-12-21T10:34:36+01:00\nCompleted At: 2026-12-21T10:34:34+01:00\nreversed',
+            }),
+            line({
+                step_index: 6,
+                type: 'GENERIC',
+                status: 'DONE',
+                content: 'Created At: invalid\nCompleted At: 2026-12-21T10:34:36+01:00\nmalformed',
+            }),
+            line({
+                step_index: 7,
+                type: 'GENERIC',
+                status: 'DONE',
+                content: 'no headers at all',
+            }),
+        ]);
+        for (const stepIdx of [1, 2, 3, 4, 5, 6, 7]) {
+            log(agyPayload(stepIdx, { name: 'run_command', args: { CommandLine: `cmd ${stepIdx}` } }, path));
+        }
+        // trigger backfill for all seven pending rows
+        log(agyPayload(8, { name: 'read_file', args: {} }, path));
+        expect(rows()).toMatchObject([
+            { call_id: '1', duration_ms: 2000 },
+            { call_id: '2', duration_ms: 0 },
+            { call_id: '3', duration_ms: null },
+            { call_id: '4', duration_ms: null },
+            { call_id: '5', duration_ms: null },
+            { call_id: '6', duration_ms: null },
+            { call_id: '7', duration_ms: null },
+            { call_id: '8', duration_ms: null },
+        ]);
+        // once the RUNNING step finishes, its duration_ms is filled
+        writeTranscript(logs, [
+            line({
+                step_index: 3,
+                type: 'GENERIC',
+                status: 'DONE',
+                content: 'Created At: 2026-12-21T10:34:34+01:00\nCompleted At: 2026-12-21T10:34:39+01:00\nfinished',
+            }),
+        ]);
+        log(agyPayload(9, { name: 'read_file', args: {} }, path));
+        expect(rows()[2]).toMatchObject({ call_id: '3', duration_ms: 5000 });
     });
 
     test('rows older than a day are no longer filled', () => {
@@ -1102,9 +1219,114 @@ describe('database', () => {
         const db = new Database(file, { readonly: true });
         try {
             expect(db.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
+            expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
+            const columns = db.query('PRAGMA table_info(tool_calls)').all() as {
+                name: string;
+                type: string;
+                notnull: number;
+            }[];
+            expect(columns.find((col) => col.name === 'duration_ms')).toMatchObject({
+                name: 'duration_ms',
+                type: 'INTEGER',
+                notnull: 0,
+            });
         } finally {
             db.close();
         }
+    });
+
+    test('migrating a v4 database adds nullable duration_ms, preserves existing rows and bumps user_version to 5', () => {
+        mkdirSync(join(dir, 'log'), { recursive: true });
+        const legacy = new Database(file, { create: true });
+        try {
+            legacy.run(`
+                CREATE TABLE tool_calls (
+                    id INTEGER PRIMARY KEY,
+                    ts TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    call_id TEXT NOT NULL,
+                    turn_id TEXT,
+                    parent_session_id TEXT,
+                    subagent_id TEXT,
+                    subagent_type TEXT,
+                    model TEXT,
+                    root TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    tool TEXT NOT NULL,
+                    command TEXT,
+                    file_path TEXT,
+                    failed INTEGER NOT NULL,
+                    error TEXT,
+                    exit_code INTEGER,
+                    interrupted INTEGER,
+                    output TEXT,
+                    stderr TEXT,
+                    output_chars INTEGER,
+                    input TEXT NOT NULL,
+                    extra TEXT,
+                    UNIQUE (agent, session_id, call_id)
+                );
+                PRAGMA user_version = 4;
+            `);
+            legacy
+                .query(
+                    `INSERT INTO tool_calls (ts, agent, session_id, call_id, root, tool_name, tool, failed, input, extra)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                )
+                .run(
+                    NOW.toISOString(),
+                    'claude',
+                    's-old',
+                    'toolu_old',
+                    dir,
+                    'Read',
+                    'read',
+                    0,
+                    '{}',
+                    JSON.stringify({ duration_ms: 88, cwd: dir }),
+                );
+        } finally {
+            legacy.close();
+        }
+
+        const fresh = toRow(
+            'claude',
+            { session_id: 's-new', tool_use_id: 'toolu_new', cwd: dir, tool_name: 'Read', duration_ms: 320 },
+            {},
+            NOW,
+        ) as ToolCallRow;
+        writeRow(fresh);
+
+        const db = new Database(file, { readonly: true });
+        try {
+            expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
+            const columns = db.query('PRAGMA table_info(tool_calls)').all() as {
+                name: string;
+                type: string;
+                notnull: number;
+            }[];
+            expect(columns.find((col) => col.name === 'duration_ms')).toMatchObject({
+                name: 'duration_ms',
+                type: 'INTEGER',
+                notnull: 0,
+            });
+        } finally {
+            db.close();
+        }
+
+        expect(rows()).toMatchObject([
+            {
+                call_id: 'toolu_old',
+                duration_ms: null,
+                extra: JSON.stringify({ duration_ms: 88, cwd: dir }),
+            },
+            {
+                call_id: 'toolu_new',
+                duration_ms: 320,
+                extra: JSON.stringify({ cwd: dir }),
+            },
+        ]);
     });
 });
 
